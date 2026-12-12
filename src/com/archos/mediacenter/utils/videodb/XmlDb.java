@@ -14,11 +14,17 @@
 
 package com.archos.mediacenter.utils.videodb;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Handler.Callback;
 import android.os.Looper;
 import android.os.Message;
+
+import androidx.preference.PreferenceManager;
+
+import com.archos.environment.ArchosUtils;
 
 import com.archos.filecorelibrary.FileEditor;
 import com.archos.filecorelibrary.MetaFile2;
@@ -73,6 +79,8 @@ public class XmlDb implements Callback {
     private static final int PARSING_TIMEOUT = 7; // Time in seconds
     public static final String FILE_EXTENSION = "xml";
     public static final String FILE_NAME = ".archos.resume."+FILE_EXTENSION;
+    public static final String KEY_NETWORK_BOOKMARK_PROFILE = "network_bookmark_profile";
+    private static volatile String sProfileOverride = null;
     private final Handler mUiThreadHandler = new Handler(Looper.getMainLooper(), this);
     private static final Map<String, WriteTask> sRemoteWriteTasks = new ConcurrentHashMap<>();
     private static final Map<String, ParseTask> sRemoteParseTasks = new ConcurrentHashMap<>();
@@ -95,11 +103,12 @@ public class XmlDb implements Callback {
         }
     }
 
-    private static class ContentHandler extends DefaultHandler {
+    static class ContentHandler extends DefaultHandler {
         private final Uri mLocation;
         public VideoDbInfo mCurrentEntry = null;
         private final StringBuffer mBuffer = new StringBuffer();
         private VideoDbInfo mResult = new VideoDbInfo();
+        private String mCurrentProfile = null;
 
         public ContentHandler(Uri location) {
             mLocation = location;
@@ -160,13 +169,25 @@ public class XmlDb implements Callback {
             } else if (localName.equals("last_time_played")) {
                 mCurrentEntry.lastTimePlayed = Long.decode(getString());
                 if (log.isDebugEnabled()) log.debug("endElement: last_time_played={}", mCurrentEntry.lastTimePlayed);
+            } else if (localName.equals("profile")) {
+                mCurrentProfile = sanitizeProfile(getString());
+                if (log.isDebugEnabled()) log.debug("endElement: profile={}", mCurrentProfile);
             } else if (localName.equals("network_database")) {
+                String expectedProfile = getProfile();
+                if (expectedProfile != null && mCurrentProfile != null && !expectedProfile.equals(mCurrentProfile)) {
+                    if (log.isDebugEnabled()) log.debug("endElement: ignoring entry for profile={} (expected={})", mCurrentProfile, expectedProfile);
+                    mResult = null;
+                    mCurrentEntry = null;
+                    mCurrentProfile = null;
+                    return;
+                }
                 mResult = mCurrentEntry;
                 if (mCurrentEntry.uri != null) {
                     sRemoteCache.put(mCurrentEntry.uri, mCurrentEntry);
                     sRemoteXmlLocationCache.put(mCurrentEntry.uri, mLocation);
                 }
                 mCurrentEntry = null;
+                mCurrentProfile = null;
             }
         }
         public VideoDbInfo getResult() {
@@ -328,7 +349,7 @@ public class XmlDb implements Callback {
      * @param videoFileUri
      * @return
      */
-    private static VideoDbInfo parseXml(Uri videoFileUri) {
+    static VideoDbInfo parseXml(Uri videoFileUri) {
         final Uri location = getReadXmlPath(videoFileUri);
         if(location==null)
             return null;
@@ -429,9 +450,12 @@ public class XmlDb implements Callback {
     public static List<MetaFile2> extractAssociatedWithUriDbXmlMetafileFromList(List<MetaFile2> metaFile2List, Uri videoFile){
         List<MetaFile2> toReturn = new ArrayList<>();
         String name = FileUtils.getName(videoFile);
-        if (log.isDebugEnabled()) log.debug("extractAssociatedWithUriDbXmlMetafileFromList: videoFile={}, decodedName=[{}]", videoFile, name);
+        String profile = getProfile();
+        String profilePart = profile != null ? "\\." + Pattern.quote(profile) : "";
+        String regex = "^\\." + Pattern.quote(name) + profilePart + "\\.[0-9]*\\" + FILE_NAME;
+        if (log.isDebugEnabled()) log.debug("extractAssociatedWithUriDbXmlMetafileFromList: videoFile={}, decodedName=[{}], profile=[{}]", videoFile, name, profile);
             for(MetaFile2 mf : metaFile2List){
-                boolean match = mf.getName().matches("^\\."+ Pattern.quote(name)+"\\.[0-9]*\\"+FILE_NAME);
+                boolean match = mf.getName().matches(regex);
                 if (log.isDebugEnabled()) log.debug("extractAssociatedWithUriDbXmlMetafileFromList: candidate=[{}] match={}", mf.getName(), match);
                 if(match){
                     toReturn.add(mf);
@@ -465,7 +489,9 @@ public class XmlDb implements Callback {
      * @return VideoDbInfo
      */
     public static VideoDbInfo extractBasicVideoInfoFromXmlFileName(Uri fileUri){
-        String pattern = ".*\\.(\\d+)\\"+FILE_NAME;
+        String profile = getProfile();
+        String profilePart = profile != null ? "\\." + Pattern.quote(profile) : "";
+        String pattern = ".*" + profilePart + "\\.(\\d+)\\" + FILE_NAME;
         Pattern r = Pattern.compile(pattern);
         String filename = FileUtils.getName(fileUri);
         Matcher m = r.matcher(filename);
@@ -502,7 +528,9 @@ public class XmlDb implements Callback {
      * @return
      */
     public static String extractVideoFileNameFromNFOFileName(String xmlFilename){
-        String pattern = "\\.(.*)\\.\\d+\\"+FILE_NAME;
+        String profile = getProfile();
+        String profilePart = profile != null ? "\\." + Pattern.quote(profile) : "";
+        String pattern = "\\.(.*)" + profilePart + "\\.\\d+\\" + FILE_NAME;
         Pattern r = Pattern.compile(pattern);
         Matcher m = r.matcher(xmlFilename);
         if (m.find()) {
@@ -555,7 +583,7 @@ public class XmlDb implements Callback {
      * @param entry
      * @return
      */
-    private static boolean writeXml(VideoDbInfo entry, Uri previousXmlUri) {
+    static boolean writeXml(VideoDbInfo entry, Uri previousXmlUri) {
         //first, merge remote cache with cache in memory
         if(entry==null)
             return false;
@@ -629,15 +657,58 @@ public class XmlDb implements Callback {
         return null;
     }
 
-    private static Uri getXmlPath(VideoDbInfo videoFile) {
+    /**
+     * Sanitize a network bookmark profile name so it is safe to embed in filenames and XML.
+     * Returns null when blank/empty so callers fall back to the shared classic filename.
+     */
+    public static String sanitizeProfile(String rawProfile) {
+        if (rawProfile == null) return null;
+        String trimmed = rawProfile.trim();
+        if (trimmed.isEmpty()) return null;
+        String sanitized = trimmed.replaceAll("[^a-zA-Z0-9_-]", "_");
+        return sanitized.isEmpty() ? null : sanitized;
+    }
+
+    /**
+     * Returns the active sanitized network bookmark profile, or null for the shared default.
+     */
+    public static String getProfile() {
+        if (sProfileOverride != null) {
+            return sanitizeProfile(sProfileOverride);
+        }
+        Context context = ArchosUtils.getGlobalContext();
+        if (context == null) return null;
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        return sanitizeProfile(prefs.getString(KEY_NETWORK_BOOKMARK_PROFILE, null));
+    }
+
+    /**
+     * Override the active network bookmark profile (pass null to read from SharedPreferences).
+     */
+    public static void setProfile(String profile) {
+        sProfileOverride = profile;
+        clearCache();
+    }
+
+    /**
+     * Clear in-memory remote XML caches (e.g. when the active profile changes).
+     */
+    public static void clearCache() {
+        sRemoteCache.clear();
+        sRemoteXmlLocationCache.clear();
+    }
+
+    static Uri getXmlPath(VideoDbInfo videoFile) {
         if (videoFile == null)
             return null;
         Uri parentUri = FileUtils.getParentUrl(videoFile.uri);
         if(parentUri!=null && parentUri.getPath()!=null && !parentUri.getPath().isEmpty()){
             //calculating percent
             double percent = (float) videoFile.resume/(float)videoFile.duration * 100.0;
-            Uri xml = Uri.withAppendedPath(parentUri, "."+FileUtils.getName(videoFile.uri)+"."+((int)percent)+FILE_NAME);
-            if (log.isDebugEnabled()) log.debug("getXmlPath: videoFile.uri={}, decodedName=[{}], xmlUri={}", videoFile.uri, FileUtils.getName(videoFile.uri), xml);
+            String profile = getProfile();
+            String profileSegment = profile != null ? "." + profile : "";
+            Uri xml = Uri.withAppendedPath(parentUri, "." + FileUtils.getName(videoFile.uri) + profileSegment + "." + ((int) percent) + FILE_NAME);
+            if (log.isDebugEnabled()) log.debug("getXmlPath: videoFile.uri={}, decodedName=[{}], profile=[{}], xmlUri={}", videoFile.uri, FileUtils.getName(videoFile.uri), profile, xml);
             return xml;
         }
         return null;
@@ -654,7 +725,13 @@ public class XmlDb implements Callback {
         writer.append("<").append(name).append(">").append(element).append("</").append(name).append(">\n");
     }
 
-    private static void writeXmlEntry(StringWriter writer, VideoDbInfo entry) {
+    static void writeXmlEntry(StringWriter writer, VideoDbInfo entry) {
+        String profile = getProfile();
+        if (profile != null) {
+            writer.append("<profile>");
+            escapeAndAppendString(profile, writer);
+            writer.append("</profile>\n");
+        }
         writer.append("<path>");
         escapeAndAppendString(FileUtils.getName(entry.uri), writer);
         writer.append("</path>\n");
